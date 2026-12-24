@@ -1,0 +1,5 @@
+rl success num: 95
+rl success average time: 19.862105263157897
+rl success average probability: 0.2677894736842105
+rl timeout num: 0
+rl exposure num: 5

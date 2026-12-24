@@ -1,0 +1,5 @@
+rl success num: 90
+rl success average time: 20.804444444444446
+rl success average probability: 0.12128888888888889
+rl timeout num: 0
+rl exposure num: 10
