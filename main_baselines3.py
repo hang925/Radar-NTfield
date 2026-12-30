@@ -10,7 +10,7 @@ from stable_baselines3.common.callbacks import EvalCallback, CallbackList, BaseC
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecNormalize
 
-from env.Radar import *
+from env.new_radar_differential import RadarEnvForTrainChild
 from src.utils import make_train_path
 
 
@@ -35,23 +35,16 @@ def eval_callback(eval_env, model_path):
 
 def make_func_list(func_kwargs_list: list[dict]):
     func_list = []
-    rc = RadarEnvForTrainChild()  # 注意多进程/多线程安全问题
     for func_kwargs in func_kwargs_list:
-        def aux_func(kw):  # 默认参数kwargs会立即捕获当前循环的kwargs值（而非引用循环变量本身），解决了不加参数时 闭包延迟绑定 所导致的闭包变量共享问题
-            def func():  # 在 func() 之外的 rc 只会取循环结束的 rc 应用到 func() 之内
-                if 'radar_num' in kw:
-                    rc.set_radar_num(kw['radar_num'])
-                    if 'pd_thresh' in kw:
-                        rc.set_p_thresh(kw['pd_thresh'])
-                        if 'radar_range' in kw:
-                            rc.set_radar_range(kw['radar_range'])
-                else:
-                    rc.set_radar_num(1)
-                return Monitor(rc)
+        def make_env(kw=func_kwargs):
+            # 每个子进程创建独立环境，避免多个环境共享同一个 rc 实例。
+            env = RadarEnvForTrainChild()
+            env.set_radar_num(kw.get('radar_num', 1))
+            env.set_p_thresh(kw.get('pd_thresh', 0.7))
+            env.set_radar_range(kw.get('radar_range', 20))
+            return Monitor(env)
 
-            return func
-
-        func_list.append(aux_func(func_kwargs))
+        func_list.append(make_env)
     return func_list
 
 
@@ -84,7 +77,8 @@ def main():
                 # n_steps=1,  # 若大于 1 则是 n 步截断，且采用 NStepReplayBuffer
                 # ent_coef="auto",  # 熵正则项 alpha
                 # target_update_interval=1,
-                target_entropy=-1,  # auto = -dim(action)
+                # 动作为期望 [v_cmd, omega_cmd]，维度是 2；SAC 默认目标熵为 -dim(action)。
+                target_entropy=-train_env.action_space.shape[0],
                 # use_sde=False,
                 # sde_sample_freq=-1,
                 # use_sde_at_warmup=False,

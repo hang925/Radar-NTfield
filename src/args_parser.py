@@ -17,7 +17,7 @@ class ArgsParser:
         self.parser.add_argument('--learning_rate', type=float, default=3e-4, help='学习率')
         self.parser.add_argument('--batch_size', type=int, default=256, help='批次大小')
         self.parser.add_argument('--gamma', type=float, default=0.99, help='回报折扣')
-        self.parser.add_argument('--target_entropy', type=float, default=-1, help='目标熵')
+        self.parser.add_argument('--target_entropy', type=float, default=-2, help='目标熵（动作维度为 2）')
 
     def get_args(self, config_path):
         self.args = self.parser.parse_args()  # 这里会同时读取命令行传入的参数

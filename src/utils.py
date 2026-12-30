@@ -89,16 +89,17 @@ def get_rl_traj(env, observation, model):
     done = False
     while not done:
         action, _ = model.predict(observation)
-        observation, _, done, _, information = env.step(action)  # 超时 / 到达 时，done 为 True
+        observation, _, terminated, truncated, information = env.step(action)
+        done = terminated or truncated
         trajectory_points.append(np.array(env.uav_pos))
         # append 加入的是对应变量或对象的地址，会出现引用覆盖，即所有元素都指向同一个地址，所有元素的值是一样的；如果创建副本就不会发生这个问题
-        if information['timeout']:
-            information['fail reason'] = 'timeout'
-            del information['timeout']
-        if information['exposure']:
-            done = True  # 暴露时也终止
-            information['fail reason'] = 'exposure'
-            del information['exposure']
+        if not information['reach']:
+            if information.get('exposure'):
+                information['fail reason'] = 'exposure'
+            elif information.get('timeout'):
+                information['fail reason'] = 'timeout'
+            elif information.get('cross_border'):
+                information['fail reason'] = 'cross_border'
         pd.append(1 - np.exp(-information['cumulative probability']))  # 💛💛💛
         t.append(env.dt * information['total time steps'])  # 💛💛💛
 
@@ -195,16 +196,18 @@ def eval_model(env, model, eval_path='logs/SAC/00/eval', traj_num=1, comparison=
                 rl_success_num += 1
                 total_time = round(rl_information['total time steps'] * env.dt, 1)
                 pd = round(rl_information['detection probability'], 3)
+                path_length = round(rl_information['path_length'], 2)
 
                 rl_success_time.append(total_time)
                 rl_success_pd.append(pd)
                 # rl_stats = f'rl succeed, total time: {total_time}, detection probability: {pd}\n'
-                rl_stats = f'CL-RL: total time: {total_time}, detection probability: {pd}\n'
+                rl_stats = (f'CL-RL: total time: {total_time}, path length: {path_length}, '
+                            f'detection probability: {pd}\n')
             else:
                 rl_failure_num += 1
                 reason = rl_information['fail reason']
                 rl_failure_info.append(reason)
-                rl_stats = f'rl {reason}\n'
+                rl_stats = f'rl {reason}, path length: {rl_information["path_length"]:.2f}\n'
 
             if comparison:
                 solve_time = round(ocp_information['solve time'], 3)
@@ -229,8 +232,13 @@ def eval_model(env, model, eval_path='logs/SAC/00/eval', traj_num=1, comparison=
             # plt.show()
             fig.savefig(f'{root_dir_path}/{i + 1}.png')
 
-            plot_pd(x1=rl_information['t'], y1=rl_information['pd'], x2=ocp_information['t'], y2=ocp_information['pd'],
-                    file_name=f'{root_dir_path}/{i + 1}_pd.png')
+            if comparison:
+                plot_pd(x1=rl_information['t'], y1=rl_information['pd'],
+                        x2=ocp_information['t'], y2=ocp_information['pd'],
+                        file_name=f'{root_dir_path}/{i + 1}_pd.png')
+            else:
+                plot_pd(x1=rl_information['t'], y1=rl_information['pd'],
+                        file_name=f'{root_dir_path}/{i + 1}_pd.png')
 
         plt.close(fig)
 
@@ -248,27 +256,30 @@ def eval_model(env, model, eval_path='logs/SAC/00/eval', traj_num=1, comparison=
     #         f.write(f'ocp average solve time: {np.mean(ocp_solve_time)}\n')
 
 
-def plot_pd(x1, y1, x2, y2, file_name):
+def plot_pd(x1, y1, file_name, x2=None, y2=None):
     fig, ax = plt.subplots()
     ax.plot(x1, y1, lw=2, color=plt.cm.Set1(1 / 9), label=f'CL-RL')
-    ax.plot(x2, y2, lw=2, color='g', label=f'NLP')
     ax.scatter(x1[-1], y1[-1], color=plt.cm.Set1(1 / 9), s=10, alpha=0.5, marker='o')
-    ax.scatter(x2[-1], y2[-1], color='g', s=10, alpha=0.5, marker='o')
     ax.annotate(f'({x1[-1]:.1f}, {y1[-1]:.2f})',
                 xy=(x1[-1], y1[-1]),  # 标注点
                 # xytext=(x1[-1] - 3, y1[-1] + 0.07),
                 xytext=(x1[-1] + 1, y1[-1] - 0.07),
                 arrowprops=dict(arrowstyle='->'))
-    ax.annotate(f'({x2[-1]:.1f}, {y2[-1]:.2f})',
-                xy=(x2[-1], y2[-1]),  # 标注点
-                # xytext=(x2[-1] - 3, y2[-1] + 0.07),
-                xytext=(x2[-1] - 4, y2[-1] + 0.07),
-                arrowprops=dict(arrowstyle='->'))
+    x_max = np.ceil(x1[-1])
+    if x2 is not None and y2 is not None:
+        ax.plot(x2, y2, lw=2, color='g', label=f'NLP')
+        ax.scatter(x2[-1], y2[-1], color='g', s=10, alpha=0.5, marker='o')
+        ax.annotate(f'({x2[-1]:.1f}, {y2[-1]:.2f})',
+                    xy=(x2[-1], y2[-1]),  # 标注点
+                    # xytext=(x2[-1] - 3, y2[-1] + 0.07),
+                    xytext=(x2[-1] - 4, y2[-1] + 0.07),
+                    arrowprops=dict(arrowstyle='->'))
+        x_max = max(x_max, np.ceil(x2[-1]))
 
     # plt.axis('equal')
     ax.set_xlabel('t (s)')
     ax.set_ylabel('cumulative probability')
     ax.set_ylim([-0.1, 1])
-    ax.set_xlim([0, np.max([np.ceil(x1[-1]), np.ceil(x2[-1])])])
+    ax.set_xlim([0, x_max])
     plt.legend()
     plt.savefig(file_name)

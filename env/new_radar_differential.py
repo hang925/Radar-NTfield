@@ -5,6 +5,14 @@ import numpy as np
 
 
 class RadarEnvForTrain(gym.Env):
+    """加速度受限的雷达规避环境（机器狗中层平面运动近似）。
+
+    策略输出车体坐标系的期望 ``[v_cmd, omega_cmd]``。环境不再建模左右轮，
+    而是直接限制实际纵向加速度、角加速度和总平面加速度
+    ``sqrt((dv/dt)^2 + (v * omega)^2)``。这样适合高层雷达规避和最短路径
+    决策，同时保留机器狗在实际速度变化和转向时的动力学约束。
+    """
+
     def __init__(self):
         self.area_len = 150
         # parameterized detection model of radar
@@ -23,10 +31,16 @@ class RadarEnvForTrain(gym.Env):
 
         self.uav_pos = None                     # 无人机位置
         self.uav_psi = None                     # 无人机的朝向角，与x正方向的夹角，逆正顺负
-        self.uav_vel = 10.0                     # 当前线速度（差速模型下作为状态量；初值 10 仅用于算 t_thresh）
-        self.uav_vel_min = 0.0                  # 最小线速度；允许倒车可设负值，如 -5.0
-        self.uav_vel_max = 15.0                 # 最大线速度
-        self.uav_omega_max = np.pi / 4          # 最大角速度 (rad/s)
+        self.uav_vel = 10.0                     # 当前线速度；初值 10 仅用于计算 t_thresh
+        self.uav_omega = 0.0                    # 当前角速度
+        # 车体运动指令边界
+        self.uav_vel_min = -5.0                 # m/s，允许低速倒车
+        self.uav_vel_max = 15.0                 # m/s
+        self.uav_omega_max = np.pi / 4          # rad/s，车体最大角速度
+        # 加速度约束：纵向切向、总平面以及角加速度
+        self.uav_long_accel_max = 4.0            # m/s^2，|dv/dt| 上限
+        self.uav_total_accel_max = 4.0            # m/s^2，总平面加速度上限
+        self.uav_omega_accel_max = 3.0           # rad/s^2，|domega/dt| 上限
         self.des_pos = np.array([140, 140])     # 目标点位置
         self.pos_rel_des_max = None             # 相对终点的最大距离
 
@@ -45,49 +59,111 @@ class RadarEnvForTrain(gym.Env):
         self.scale_delta_d = 6          # 接近系数
         self.scale_reach = 200          # 到达系数
         self.scale_time = 0.5           # 时间系数
-        self.scale_border = -200        # 越界系数
+        self.scale_border = 200         # 越界惩罚系数（正值）
         self.scale_detect_rate = 0.1    # 探测率系数
         self.scale_exposure = 200       # 暴露系数
+        self.scale_path = 1.0           # 实际路径长度惩罚系数（米）
 
-        # 差速驱动：动作 = [线速度 v, 角速度 omega]
+        # 机器狗中层运动指令：动作 = 期望车体 [v_cmd, omega_cmd]
         action_low = np.array([self.uav_vel_min, -self.uav_omega_max], dtype=np.float32)
         action_high = np.array([self.uav_vel_max, self.uav_omega_max], dtype=np.float32)
         self.action_space = gym.spaces.Box(low=action_low, high=action_high)
 
-        # 状态：相对终点x,y、朝向、当前线速度、瞬时探测率、累积概率 + 5台雷达方向(10) = 16
+        # 状态：相对终点x,y、朝向、实际线速度、实际角速度、
+        # 瞬时探测率、累积概率 + 5台雷达方向(10) = 17。
+        # 雷达方向分量的取值范围是 [-1, 1]，不能继续声明成 [0, 1]。
+        self.observation_dim = 7 + 2 * self.max_radar_num
+        observation_low = np.array(
+            [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            + [-1.0, -1.0] * self.max_radar_num,
+            dtype=np.float32)
         self.observation_space = gym.spaces.Box(
-            low=np.zeros(16, dtype=np.float32),
-            high=np.ones(16, dtype=np.float32))
+            low=observation_low,
+            high=np.ones(self.observation_dim, dtype=np.float32),
+            dtype=np.float32)
+
+        # 所有采样都通过实例自己的随机数生成器，保证 reset(seed=...) 可复现。
+        self.np_random = np.random.default_rng()
 
     def reset(self, seed=None, options=None):
+        if seed is not None:
+            self.np_random = np.random.default_rng(seed)
         # 计数清空
         self.t_num = 0
         self.p_r = 0
+        self.path_length = 0.0
         # 重置环境
         self.reset_uav()
         self.reset_radar()
         self.reset_waypoint()
         self.update_pt()
 
-        self.pos_rel_des_max = self.des_pos - self.uav_pos
+        # 固定 reset 时的相对位置尺度；使用绝对值并对零分量做保护，避免除零。
+        self.pos_rel_des_max = np.maximum(np.abs(self.des_pos - self.uav_pos), 1e-6)
         observation = self.cal_states()
         info = {}
         return observation, info
 
     def step(self, action):
-        # ---- 差速动作解包与裁剪 ----
-        action = np.asarray(action, dtype=np.float32).flatten()
+        # ---- 动作解包与裁剪 ----
+        action = np.asarray(action, dtype=np.float32).reshape(-1)
+        if action.shape != self.action_space.shape:
+            raise ValueError(
+                f"环境需要形状为 {self.action_space.shape} 的 [v, omega] 动作，"
+                f"实际收到形状 {action.shape}。旧的 Dubins 一维动作/模型不能继续使用。")
+        if not np.all(np.isfinite(action)):
+            raise ValueError("动作 [v, omega] 必须是有限数值。")
         v_cmd = float(np.clip(action[0], self.uav_vel_min, self.uav_vel_max))
         omega_cmd = float(np.clip(action[1], -self.uav_omega_max, self.uav_omega_max))
 
         d_now = np.linalg.norm(self.uav_pos - self.des_pos)
+        v_prev = self.uav_vel
+        omega_prev = self.uav_omega
+
+        # ---- 先施加纵向加速度和角加速度上限 ----
+        v_candidate = float(np.clip(
+            v_prev + np.clip(v_cmd - v_prev,
+                             -self.uav_long_accel_max * self.dt,
+                             self.uav_long_accel_max * self.dt),
+            self.uav_vel_min, self.uav_vel_max))
+        omega_candidate = float(np.clip(
+            omega_prev + np.clip(omega_cmd - omega_prev,
+                                 -self.uav_omega_accel_max * self.dt,
+                                 self.uav_omega_accel_max * self.dt),
+            -self.uav_omega_max, self.uav_omega_max))
+
+        # ---- 再施加总平面加速度上限 ----
+        # 车体平面加速度由切向加速度 dv/dt 和向心加速度 v*omega 合成。
+        # 若同时请求强加减速和强转向，将两者相对上一状态的增量统一缩放，
+        # 保证不会突破总加速度，同时仍满足纵向/角加速度上限。
+        a_long_candidate = (v_candidate - v_prev) / self.dt
+        centripetal_candidate = abs(v_candidate * omega_candidate)
+        total_candidate = float(np.hypot(a_long_candidate, centripetal_candidate))
+        if total_candidate > self.uav_total_accel_max + 1e-12:
+            lower, upper = 0.0, 1.0
+            for _ in range(20):
+                scale = 0.5 * (lower + upper)
+                v_test = v_prev + scale * (v_candidate - v_prev)
+                omega_test = omega_prev + scale * (omega_candidate - omega_prev)
+                a_long_test = (v_test - v_prev) / self.dt
+                total_test = float(np.hypot(a_long_test, abs(v_test * omega_test)))
+                if total_test <= self.uav_total_accel_max:
+                    lower = scale
+                else:
+                    upper = scale
+            acceleration_scale = lower
+        else:
+            acceleration_scale = 1.0
+        self.uav_vel = float(
+            v_prev + acceleration_scale * (v_candidate - v_prev))
+        self.uav_omega = float(
+            omega_prev + acceleration_scale * (omega_candidate - omega_prev))
 
         # ---- 运动学更新（保持先更新位置、再更新朝向的顺序）----
         self.t_num += 1
-        self.uav_vel = v_cmd
         self.uav_pos[0] += self.uav_vel * np.cos(self.uav_psi) * self.dt
         self.uav_pos[1] += self.uav_vel * np.sin(self.uav_psi) * self.dt
-        self.uav_psi += omega_cmd * self.dt
+        self.uav_psi += self.uav_omega * self.dt
         if self.uav_psi > 2 * np.pi:  # [0, 2pi]
             self.uav_psi -= 2 * np.pi
         elif self.uav_psi < 0:
@@ -98,41 +174,61 @@ class RadarEnvForTrain(gym.Env):
         self.update_pt()
         new_pt = self.pt
         self.p_r += 0.5 * (old_pt + new_pt) * self.dt
+        step_length = abs(self.uav_vel) * self.dt
+        self.path_length += step_length
 
         d_next = np.linalg.norm(self.uav_pos - self.des_pos)
 
         timeout_flag = self.t_num > self.t_thresh                                       # 超时
-        cross_border_flag = sum((self.uav_pos < 0) & (self.uav_pos > self.area_len))    # 越界（原代码 & 用错，保留原样以对齐基线）
+        cross_border_flag = bool(np.any((self.uav_pos < 0) | (self.uav_pos > self.area_len)))  # x/y 任一坐标越界
         exposure_flag = self.p_r > self.pr_thresh                                       # 暴露
-        reach_flag = (not timeout_flag) and (not exposure_flag) and (d_next < 10)       # 未超时和暴露的前提下，接近才算到达
-        done = timeout_flag or exposure_flag or reach_flag                              # 超时、暴露、到达终止（原代码覆盖掉了越界，保留原样以对齐基线）
+        reach_flag = (not timeout_flag) and (not exposure_flag) and (not cross_border_flag) and (d_next < 10)
+        done = timeout_flag or cross_border_flag or exposure_flag or reach_flag          # 超时、越界、暴露、到达都终止
 
         observation = self.cal_states()
 
         r_delta_d = - self.scale_delta_d * (d_next - d_now)             # 奖励靠近终点
         r_reach = self.scale_reach * reach_flag                         # 奖励到达终点
         r_time = - self.scale_time * self.dt                            # 惩罚绕圈
-        r_cross_border = - self.scale_border * cross_border_flag        # 惩罚越界（原代码符号问题，保留原样以对齐基线）
+        r_path = - self.scale_path * step_length                        # 显式惩罚实际路径长度
+        r_cross_border = - self.scale_border * cross_border_flag        # 惩罚越界
         r_detection = - self.scale_detect_rate * self.pt                # 惩罚被探测
         r_exposure = - self.scale_exposure * exposure_flag              # 惩罚暴露
-        reward = r_delta_d + r_reach + r_time + r_cross_border + r_detection + r_exposure
+        reward = (r_delta_d + r_reach + r_time + r_path
+                  + r_cross_border + r_detection + r_exposure)
 
-        terminated = done
+        terminated = bool(done)
         truncated = False
+        linear_acceleration = (self.uav_vel - v_prev) / self.dt
+        angular_acceleration = (self.uav_omega - omega_prev) / self.dt
+        centripetal_acceleration = abs(self.uav_vel * self.uav_omega)
+        total_acceleration = float(np.hypot(
+            linear_acceleration, centripetal_acceleration))
         info = {'reach': reach_flag, 'timeout': timeout_flag, 'exposure': exposure_flag,
+                'cross_border': cross_border_flag,
                 'total time steps': self.t_num, 'cumulative probability': self.p_r,
-                'v_cmd': self.uav_vel, 'omega_cmd': omega_cmd}
+                'path_length': self.path_length,
+                'v_cmd': v_cmd, 'omega_cmd': omega_cmd,
+                'linear_velocity': self.uav_vel, 'angular_velocity': self.uav_omega,
+                'linear_acceleration': linear_acceleration,
+                'centripetal_acceleration': centripetal_acceleration,
+                'total_acceleration': total_acceleration,
+                'angular_acceleration': angular_acceleration,
+                'acceleration_scale': acceleration_scale}
         return observation, reward, terminated, truncated, info
 
     def cal_states(self):
         pos_rel_des = self.des_pos - self.uav_pos
-        pos_rel_des_norm = pos_rel_des / self.pos_rel_des_max
-        psi_norm = self.uav_psi / (2 * np.pi)
+        pos_rel_des_norm = np.clip(pos_rel_des / self.pos_rel_des_max, -1.0, 1.0)
+        psi_norm = np.clip(self.uav_psi / (2 * np.pi), 0.0, 1.0)
         denom = max(self.uav_vel_max - self.uav_vel_min, 1e-8)
-        v_norm = (self.uav_vel - self.uav_vel_min) / denom              # ∈ [0,1]
+        v_norm = np.clip((self.uav_vel - self.uav_vel_min) / denom, 0.0, 1.0)  # ∈ [0,1]
+        omega_norm = np.clip(
+            (self.uav_omega + self.uav_omega_max) / (2 * self.uav_omega_max), 0.0, 1.0)
 
         states = [pos_rel_des_norm[0], pos_rel_des_norm[1], psi_norm,
-                  v_norm, self.pt, self.p_r / self.pr_thresh]
+                  v_norm, omega_norm,
+                  np.clip(self.pt, 0.0, 1.0), np.clip(self.p_r / self.pr_thresh, 0.0, 1.0)]
         # 以下状态并不包含相对雷达距离，不能反映pt
         for i in range(self.radar_num):
             pos_rel_radar = self.radar_pos[i] - self.uav_pos
@@ -145,12 +241,14 @@ class RadarEnvForTrain(gym.Env):
             states.append(pos_rel_radar_norm[1])
         for _ in range(2 * (self.max_radar_num - self.radar_num)):
             states.append(0)
-        return np.array(states, dtype=np.float32)
+        return np.clip(np.array(states, dtype=np.float32),
+                       self.observation_space.low, self.observation_space.high)
 
     def reset_uav(self):
-        self.uav_pos = np.random.rand(2) * 20
-        self.uav_psi = np.random.rand() * 2 * np.pi
-        self.uav_vel = 0.0  # 差速模型每步由动作直接设定；这里给初值供 reset 时 cal_states 读取
+        self.uav_pos = self.np_random.random(2) * 20
+        self.uav_psi = self.np_random.random() * 2 * np.pi
+        self.uav_vel = 0.0
+        self.uav_omega = 0.0
 
     def reset_radar(self):
         self.radar_num = 1
@@ -174,7 +272,7 @@ class RadarEnvForTrain(gym.Env):
         radar_pos = []
         for _ in range(self.radar_num):
             while True:
-                alt_pos = np.array([30, 30]) + np.random.rand(2) * 90
+                alt_pos = np.array([30, 30]) + self.np_random.random(2) * 90
                 # 备选位置满足与已选位置的距离大于给定值，则跳出循环
                 if len(radar_pos) == 0 or not any(
                         np.linalg.norm(alt_pos - temp_pos) < self.radar_interval for temp_pos in radar_pos):
@@ -198,6 +296,8 @@ class RadarEnvForTrain(gym.Env):
 class RadarEnvForTrainChild(RadarEnvForTrain):
     def __init__(self):
         super().__init__()
+        # Child 覆盖了 reset_radar，不会执行父类的 radar_num=1 默认设置。
+        self.radar_num = 1
 
     def reset_radar(self):
         self.random_radar()
